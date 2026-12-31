@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.2";
+import { isSubscriptionActive, paymentKey } from "../_shared/billing.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -64,47 +65,32 @@ serve(async (req) => {
     }
 
     const productType = session.metadata?.product_type;
-    const paymentIntentId = session.payment_intent as string;
-    logStep("Processing payment", { productType, paymentIntentId });
+    const paymentId = paymentKey(session);
+    logStep("Processing payment", { productType, paymentId });
 
     // CRITICAL: Check if this payment was already processed (idempotency check)
     // This prevents replay attacks and race conditions
-    if (paymentIntentId) {
-      const { data: existingTx } = await supabaseClient
-        .from("credit_transactions")
-        .select("id")
-        .eq("stripe_payment_id", paymentIntentId)
-        .maybeSingle();
+    const { data: existingTx } = await supabaseClient
+      .from("credit_transactions")
+      .select("id")
+      .eq("stripe_payment_id", paymentId)
+      .maybeSingle();
 
-      if (existingTx) {
-        logStep("Payment already processed", { paymentIntentId });
-        return new Response(JSON.stringify({ 
-          success: true, 
-          message: "Payment already processed",
-          already_processed: true
-        }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-          status: 200,
-        });
-      }
+    if (existingTx) {
+      logStep("Payment already processed", { paymentId });
+      return new Response(JSON.stringify({ 
+        success: true, 
+        message: "Payment already processed",
+        already_processed: true
+      }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: 200,
+      });
     }
 
     if (productType === "credits") {
-      // Add 5 credits
-      const { data: profile } = await supabaseClient
-        .from("profiles")
-        .select("credits")
-        .eq("id", user.id)
-        .single();
-
-      const newCredits = (profile?.credits ?? 0) + 5;
-      
-      await supabaseClient
-        .from("profiles")
-        .update({ credits: newCredits })
-        .eq("id", user.id);
-
-      // Log transaction with unique stripe_payment_id (database constraint prevents duplicates)
+      // Log the transaction before adding credits: its unique stripe_payment_id
+      // means only one of two simultaneous requests gets past this point
       const { error: txError } = await supabaseClient
         .from("credit_transactions")
         .insert({
@@ -112,13 +98,13 @@ serve(async (req) => {
           amount: 5,
           type: "purchase",
           description: "Purchased 5 credit pack",
-          stripe_payment_id: paymentIntentId,
+          stripe_payment_id: paymentId,
         });
 
       // Handle race condition: if insert fails due to unique constraint, payment was already processed
       if (txError) {
         if (txError.code === "23505") { // Unique violation
-          logStep("Duplicate payment detected via constraint", { paymentIntentId });
+          logStep("Duplicate payment detected via constraint", { paymentId });
           return new Response(JSON.stringify({ 
             success: true, 
             message: "Payment already processed",
@@ -131,8 +117,41 @@ serve(async (req) => {
         throw new Error(`Failed to log transaction: ${txError.message}`);
       }
 
+      // Add 5 credits
+      const { data: profile } = await supabaseClient
+        .from("profiles")
+        .select("credits")
+        .eq("id", user.id)
+        .single();
+
+      const newCredits = (profile?.credits ?? 0) + 5;
+      
+      const { error: creditError } = await supabaseClient
+        .from("profiles")
+        .update({ credits: newCredits })
+        .eq("id", user.id);
+
+      if (creditError) {
+        // Undo the log entry so that reloading the page tries again
+        await supabaseClient.from("credit_transactions").delete().eq("stripe_payment_id", paymentId);
+        throw new Error(`Failed to add credits: ${creditError.message}`);
+      }
+
       logStep("Credits added", { newCredits });
     } else if (productType === "subscription") {
+      // A paid checkout only proves it was paid once. Ask Stripe whether the
+      // subscription it started is still running.
+      const subscription = session.subscription
+        ? await stripe.subscriptions.retrieve(session.subscription as string)
+        : null;
+      if (!subscription || !isSubscriptionActive(subscription)) {
+        logStep("Subscription is not active", { status: subscription?.status });
+        return new Response(JSON.stringify({ success: false, message: "This subscription is no longer active" }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 200,
+        });
+      }
+
       // For subscriptions, create a tracking transaction to prevent replay attacks
       const { error: txError } = await supabaseClient
         .from("credit_transactions")
@@ -141,13 +160,13 @@ serve(async (req) => {
           amount: 0,
           type: "subscription",
           description: "Subscription activated",
-          stripe_payment_id: paymentIntentId,
+          stripe_payment_id: paymentId,
         });
 
       // Handle race condition for subscription activation
       if (txError) {
         if (txError.code === "23505") { // Unique violation
-          logStep("Duplicate subscription activation detected", { paymentIntentId });
+          logStep("Duplicate subscription activation detected", { paymentId });
           return new Response(JSON.stringify({ 
             success: true, 
             message: "Subscription already activated",

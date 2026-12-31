@@ -1,5 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { isSubscribedInStripe } from "../_shared/billing.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -80,6 +82,27 @@ serve(async (req) => {
     }
 
     console.log(`User authenticated: user_id=${user.id}`);
+
+    // Subscribers get unlimited comics, so check with Stripe that the
+    // subscription is still running; nothing else tells us when one ends.
+    const { data: profile } = await supabaseClient
+      .from("profiles")
+      .select("subscription_status")
+      .eq("id", user.id)
+      .single();
+
+    if (profile?.subscription_status === "active" && user.email) {
+      try {
+        const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") ?? "", { apiVersion: "2025-08-27.basil" });
+        if (!(await isSubscribedInStripe(stripe, user.email))) {
+          console.log(`Subscription has ended: user_id=${user.id}`);
+          await supabaseClient.from("profiles").update({ subscription_status: "canceled" }).eq("id", user.id);
+        }
+      } catch (error) {
+        // Don't lock paying subscribers out because Stripe is unreachable
+        console.error("Could not check the subscription with Stripe:", error instanceof Error ? error.message : error);
+      }
+    }
 
     // Step 2: Atomically reserve credit (prevents race conditions)
     // This function checks subscription status, credits, and deducts if needed - all in one atomic operation
